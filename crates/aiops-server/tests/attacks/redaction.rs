@@ -568,6 +568,22 @@ async fn pin_tails_and_new_credential_keys_still_refuse(pool: PgPool) {
         ("password:1234-5678", "a two-piece PIN tail is not a port"),
         ("password:4821", "a four-digit PIN is not a port"),
         ("token:12345", "a five-digit PIN is not a port"),
+        // The five-digit cap itself: a digit tail of SIX under a
+        // non-credential last part is a PIN, not a port (round 8, N12 —
+        // the digit-tail-uncapped mutant must isolate exactly this).
+        (
+            "session-api:123456",
+            "a six-digit tail is over the port bound",
+        ),
+        // Round 8, N9: the identifier name is measured WHOLE — a
+        // 69-byte `_password` name still finds its `:` and refuses.
+        (
+            concat!(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "_password:hunter2"
+            ),
+            "a >64-byte credential name still finds its :",
+        ),
         ("pin:1234", "pin is a credential key"),
         ("otp:123456", "otp is a credential key"),
         ("passcode:998877", "passcode is a credential key"),
@@ -805,5 +821,170 @@ async fn credential_codes_refuse_and_operational_keys_opt_in(pool: PgPool) {
                 "{service}: the envelope must carry the code: {body}"
             );
         }
+    }
+}
+
+/// Review round 8, N8+N11+N9+N10: the allowlist's details. A joinable
+/// tail (`key`/`id`/`name`) is never benign alone, however it is isolated
+/// — after a value, punctuation, quotes, brackets or a comment marker.
+/// The whole name is measured, so a >64-byte dotted or `_`-joined name
+/// still finds its separator. Tab/CR/LF pad separators, fullwidth
+/// `：`/`＝` separate, `\`+escape-class bytes and non-UTF-8 decodes wipe
+/// the field, and a credential value ends at whitespace only.
+#[sqlx::test(migrations = "../aiops-store/migrations")]
+async fn allowlist_tails_long_names_and_new_separators(pool: PgPool) {
+    let s = stack(&pool, &[]).await;
+    create_project(&s.url, "pilot");
+    let key = create_ingest_key(&s.url, "pilot", "h");
+
+    // N8 + N11 — every spelling that isolates `key`/`id`/`name` loses the
+    // value: after a benign name's value, after `,`/`--`/`/`/`'`/`"`/`\t`,
+    // inside parens, in a query string, bare.
+    for (n, msg, died) in [
+        (0u64, "error: api key: cv00sent", "cv00sent"),
+        (1, "auth: session id=cv01sent", "cv01sent"),
+        (2, "error: private key: cv02sent", "cv02sent"),
+        (3, "message: secret key=cv03sent", "cv03sent"),
+        (4, "GET /v1?key=cv04sent&x=1", "cv04sent"),
+        (5, "\"api\" key: cv05sent", "cv05sent"),
+        (6, "api, key: cv06sent", "cv06sent"),
+        (7, "api -- key=cv07sent", "cv07sent"),
+        (8, "secret / key: cv08sent", "cv08sent"),
+        (9, "secret (key): cv09sent", "cv09sent"),
+        (10, "api's key: cv10sent", "cv10sent"),
+        (11, "api\tkey: cv11sent", "cv11sent"),
+        (12, "error: api  key: cv12sent", "cv12sent"),
+        (13, "key: cv13sent", "cv13sent"),
+        (14, "invalid key=cv14sent", "cv14sent"),
+        (15, "id=cv15sent", "cv15sent"),
+        (16, "name=cv16sent", "cv16sent"),
+        (17, "failed: client name: cv17sent", "cv17sent"),
+    ] {
+        let mut events = journey(0x50, n * 100);
+        events[2].error_message = Some(msg.to_owned());
+        let (status, body, _) = post_ingest(&s.base, Some(&key), batch(&events)).await;
+        assert_eq!(status, 200, "{msg}: {body}");
+        let stored = stored_bodies(&pool).await;
+        assert!(!stored.contains(died), "{died} kept: {stored}");
+    }
+
+    // N9 — the whole name is measured: a >64-byte dotted name and a
+    // 77-byte `_`-joined identifier still reach their separators.
+    for (n, msg, died) in [
+        (
+            0u64,
+            "spring.cloud.azure.active-directory.credential.client-secret.value=cv20sent",
+            "cv20sent",
+        ),
+        (
+            1,
+            "com.example.platform.integration.payments.gateway.merchant.password=cv21sent",
+            "cv21sent",
+        ),
+        (
+            2,
+            concat!(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "_password=cv22sent"
+            ),
+            "cv22sent",
+        ),
+    ] {
+        let mut events = journey(0x51, n * 100);
+        events[2].error_message = Some(msg.to_owned());
+        let (status, body, _) = post_ingest(&s.base, Some(&key), batch(&events)).await;
+        assert_eq!(status, 200, "{msg}: {body}");
+        let stored = stored_bodies(&pool).await;
+        assert!(!stored.contains(died), "{died} kept: {stored}");
+    }
+
+    // N10 — tab/CR/LF pad separators, fullwidth `：`/`＝` separate, and
+    // `\`+escape-class bytes or invalid decoded UTF-8 wipe the field
+    // whole; a value ends at whitespace only, so `&2xyz` dies inside it.
+    for (n, msg, kept_name, died) in [
+        (0u64, "password:\tcv30sent", "password:", "cv30sent"),
+        (1, "password:\ncv31sent", "password:", "cv31sent"),
+        (2, "password:\r\ncv32sent", "password:", "cv32sent"),
+        (3, "password：cv33sent", "password：", "cv33sent"),
+        (4, "password＝cv34sent", "password＝", "cv34sent"),
+        // `password\:` survives, and the stored body is JSON — a lone
+        // backslash serializes as `\\`, so the kept-name needle carries
+        // the escaped pair.
+        (5, "password\\:cv35sent", "password\\\\:", "cv35sent"),
+        // The value's `&`-tail is inside its span — `cv36sent` and
+        // `2xyz` both die.
+        (6, "password=cv36sent&2xyz", "password=", "2xyz"),
+    ] {
+        let mut events = journey(0x52, n * 100);
+        events[2].error_message = Some(msg.to_owned());
+        let (status, body, _) = post_ingest(&s.base, Some(&key), batch(&events)).await;
+        assert_eq!(status, 200, "{msg}: {body}");
+        let stored = stored_bodies(&pool).await;
+        assert!(!stored.contains(died), "{died} kept: {stored}");
+        assert!(
+            stored.contains(kept_name),
+            "{msg}: the name must still show: {stored}"
+        );
+    }
+    // …and the wipe forms take the WHOLE field, name bytes included.
+    // `wipefield` is a marker that appears in no other row, so its
+    // absence proves the name died inside the wipe too.
+    for (n, msg, died) in [
+        (0u64, r"wipefield\072cv40sent", "cv40sent"),
+        (1, r"wipefield\3a cv41sent", "cv41sent"),
+        (2, r"wipefield\N{COLON}cv42sent", "cv42sent"),
+        (3, "wipefield\0:cv43sent", "cv43sent"),
+        (4, "wipefield%C0%BAcv44sent", "cv44sent"),
+        (5, "wipefield%E0%80%BAcv45sent", "cv45sent"),
+    ] {
+        let mut events = journey(0x53, n * 100);
+        events[2].error_message = Some(msg.to_owned());
+        let (status, body, _) = post_ingest(&s.base, Some(&key), batch(&events)).await;
+        assert_eq!(status, 200, "{msg}: {body}");
+        let stored = stored_bodies(&pool).await;
+        assert!(
+            !stored.contains(died) && !stored.contains("wipefield"),
+            "{msg}: the wipe must take the whole field: {stored}"
+        );
+    }
+
+    // N13 — `…status_code` / `…exit.code` are operational at any depth:
+    // they opt in and store; `verification.code`/`backup.code` still die.
+    for keys in ["verification.code", "rpc.backup.code"] {
+        let (ok, out, _) = cli_status(&s.url, &["admin", "set-opt-in", "--project", "pilot", keys]);
+        assert!(!ok, "set-opt-in {keys} succeeded: {out}");
+    }
+    for keys in [
+        "http.response.status_code",
+        "rpc.grpc.status_code",
+        "db.response.status_code",
+        "process.exit.code",
+    ] {
+        let (ok, out, err) =
+            cli_status(&s.url, &["admin", "set-opt-in", "--project", "pilot", keys]);
+        assert!(ok, "set-opt-in {keys} refused: {err} / {out}");
+    }
+    for (n, (service, want)) in [
+        ("verification.code:cv", 400u16),
+        ("rpc.backup.code:cv", 400),
+        ("http.response.status_code:200", 200),
+        ("rpc.grpc.status_code:0", 200),
+        ("db.response.status_code:42", 200),
+        ("process.exit.code:1", 200),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (status, body, _) = post_ingest(
+            &s.base,
+            Some(&key),
+            crate::shared::batch_from(
+                "11111111111111111111111111111111",
+                &journey(0x54, n as u64 * 100),
+            )
+            .replace("reference-host", service),
+        )
+        .await;
+        assert_eq!(status, *want, "{service}: {body}");
     }
 }

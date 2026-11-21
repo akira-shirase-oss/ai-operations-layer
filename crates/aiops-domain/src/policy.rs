@@ -277,11 +277,14 @@ const NON_CREDENTIAL_NAMES: &[&[&str]] = &[
 /// name is benign in text too — except bare `code`, whose free-text value
 /// is too ambiguous to keep); these are the single-word additions, the
 /// operational vocabulary an error message legitimately carries. Each is
-/// justified in `docs/REDACTION-POLICY.md`.
+/// justified in `docs/REDACTION-POLICY.md`. No `JOINABLE_TAILS` word is
+/// benign ALONE (review round 8, N8/N11): `key`, `id`, `name` as whole
+/// names are exactly the shapes a credential wears — `?key=X`, `session
+/// id=X`, `client name: X` — their keeps live in the two-part entries
+/// (`cache key`, `public key`).
 const BENIGN_WORDS: &[&str] = &[
-    "attempt", "count", "duration", "error", "host", "id", "job", "key", "message", "method",
-    "name", "path", "port", "reason", "retry", "route", "sha256", "state", "status", "timeout",
-    "url", "user",
+    "attempt", "count", "duration", "error", "host", "job", "message", "method", "path", "port",
+    "reason", "retry", "route", "sha256", "state", "status", "timeout", "url", "user",
 ];
 
 /// Multi-word benign names that are not credential-shaped at all — the
@@ -362,6 +365,18 @@ pub fn credential_key(key: &[u8]) -> bool {
     // below (review round 7, N1/N6 — `status_code`, `aws.s3.key`,
     // `bypass`, `compass` keep; `backup_code` still dies).
     if NON_CREDENTIAL_NAMES.iter().any(|e| name_on(&parts, e)) {
+        return false;
+    }
+    // `…status_code` and `…exit.code` are operational at any namespace
+    // depth — `http.response.status_code`, `rpc.grpc.status_code`,
+    // `db.response.status_code`, `process.exit.code` are the OTel names
+    // real emitters use (round 8, N13). The trailing rule is exactly
+    // these two tails: `verification.code`, `backup.code` and every
+    // other `*code` still die.
+    let tail = |a: &[u8], b: &[u8]| {
+        parts.len() >= 2 && parts[parts.len() - 2] == a && parts[parts.len() - 1] == b
+    };
+    if tail(b"status", b"code") || tail(b"exit", b"code") {
         return false;
     }
     for part in &parts {
@@ -469,6 +484,9 @@ fn undecodable_escape(bytes: &[u8]) -> bool {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
+            // A NUL is a control byte, not text — it can sit inside a key
+            // or separator and hide the boundary the parser never sees.
+            0 => return true,
             b'%' => {
                 if matches!(bytes.get(i + 1), Some(b'u' | b'U')) {
                     return true;
@@ -476,7 +494,15 @@ fn undecodable_escape(bytes: &[u8]) -> bool {
                 i += 1;
             }
             b'\\' => {
-                if matches!(bytes.get(i + 1), Some(b'x' | b'X' | b'u' | b'U')) {
+                // `\x`, `\u`, `\U` byte escapes; `\`+digit octal (`\072`),
+                // `\`+hex CSS escapes (`\3a`), `\N{…}` named escapes
+                // (round 8, N10). `\n`, `\:`, `\\` and the rest stay
+                // plain text — they decode to bytes the parser already
+                // reads literally.
+                if matches!(bytes.get(i + 1), Some(b'x' | b'X' | b'u' | b'U'))
+                    || bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                    || bytes[i + 1..].starts_with(b"N{")
+                {
                     return true;
                 }
                 i += 1;
@@ -596,6 +622,12 @@ pub fn redact(text: &str) -> Option<String> {
             if undecodable_escape(&decoded) {
                 return Some(REDACTED.to_owned());
             }
+            // Bytes that are not valid UTF-8 — overlong encodings like
+            // `%C0%BA` (`:`) — hide separators the scanners never parse;
+            // the field dies whole (round 8, N10).
+            if std::str::from_utf8(&decoded).is_err() {
+                return Some(REDACTED.to_owned());
+            }
             // Compose the maps: decoded byte j spans view bytes o..o+len —
             // unwind through `map` to the raw extent covering them all.
             let composed: Vec<(usize, usize)> = m
@@ -676,9 +708,17 @@ fn url_password(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
     (colon + 1 < at).then_some((3 + colon + 1, i + 3 + at))
 }
 
-/// Quote and escape bytes allowed around a key and its value (`"key"`, `\"key\"`).
+/// Quote, escape and padding bytes allowed around a key and its value
+/// (`"key"`, `\"key\"`, `key\t=\t…`, `key:\n…`). Tab, CR and LF pad a
+/// separator like a space does — a newline between `password:` and its
+/// value hides nothing (round 8, N10). Closing `)`/`]`/`}` pad too —
+/// a name wrapped in brackets still names a credential: `(key): x`,
+/// `[token] = y` (review round 8, probe t4).
 fn is_quoting(b: u8) -> bool {
-    matches!(b, b' ' | b'"' | b'\'' | b'\\')
+    matches!(
+        b,
+        b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'\\' | b')' | b']' | b'}'
+    )
 }
 
 /// A secret's value that starts a JSON container: to the matching close
@@ -728,6 +768,11 @@ fn secret_value(key: &[u8], after: &[u8]) -> Option<(usize, usize)> {
     } else if after.get(j).is_some_and(|b| *b == b'=' || *b == b':') {
         1
     } else if starts_with_ignore_case(&after[j..], "%3d") {
+        3
+    } else if after[j..].starts_with("：".as_bytes()) || after[j..].starts_with("＝".as_bytes()) {
+        // Fullwidth `：`/`＝` separate like their ASCII forms — a
+        // copy-pasted `password：hunter2` is still a keyed credential
+        // (round 8, N10).
         3
     } else {
         return None;
@@ -796,10 +841,14 @@ fn secret_value(key: &[u8], after: &[u8]) -> Option<(usize, usize)> {
             .iter()
             .find(|s| starts_with_ignore_case(value, s))
             .map_or(0, |s| s.len());
+        // An unquoted value ends at whitespace ONLY — `&`, `;`, quotes
+        // and `,` are all inside a credential (`password=hunter&2xyz`
+        // keeps nothing; round 8). The same rule bounds a `Bearer`
+        // token run.
         scheme
             + value[scheme..]
                 .iter()
-                .take_while(|b| !b.is_ascii_whitespace() && !matches!(*b, b'"' | b'\'' | b'&'))
+                .take_while(|b| !b.is_ascii_whitespace())
                 .count()
     };
     let len = if last_part == b"authorization" || last_part == b"cookie" {
@@ -902,16 +951,23 @@ pub fn looks_like_secret(text: &str, field: &str) -> bool {
             return false;
         }
         let rest = &bytes[i..];
-        let key_len = rest
-            .iter()
-            .take(64)
-            .take_while(|b| is_key_byte(**b))
-            .count();
-        if key_len == 0
-            || !rest[key_len..]
-                .first()
-                .is_some_and(|b| matches!(b, b'=' | b':'))
+        // The WHOLE name is measured (round 8, N9): the input is at most
+        // 512 bytes, so a cap cannot hide a separator — a 72-byte dotted
+        // name still ends at its own `=`. The separator check also takes
+        // the fullwidth forms a copy-paste can carry.
+        let key_len = rest.iter().take_while(|b| is_key_byte(**b)).count();
+        let sep_len = if rest[key_len..].starts_with("：".as_bytes())
+            || rest[key_len..].starts_with("＝".as_bytes())
         {
+            3
+        } else {
+            usize::from(
+                rest[key_len..]
+                    .first()
+                    .is_some_and(|b| matches!(b, b'=' | b':')),
+            )
+        };
+        if key_len == 0 || sep_len == 0 {
             return false;
         }
         let key = &rest[..key_len];
@@ -1027,14 +1083,23 @@ fn segment_name(bytes: &[u8], key_start: usize, key_len: usize) -> Vec<Vec<u8>> 
 /// or a multi-word name from `NON_CREDENTIAL_NAMES` (a declared
 /// non-credential name is benign in text too — bare `code` excepted:
 /// `code: 482913` is too ambiguous to keep) or `BENIGN_TEXT_NAMES`.
-fn benign_text_name(parts: &[Vec<u8>]) -> bool {
-    if parts.len() == 1 {
-        return BENIGN_WORDS.iter().any(|w| parts[0] == w.as_bytes());
+fn benign_text_name(run: &[Vec<u8>], joined: &[Vec<u8>]) -> bool {
+    if joined.len() == 1 {
+        return BENIGN_WORDS.iter().any(|w| joined[0] == w.as_bytes());
     }
-    NON_CREDENTIAL_NAMES
-        .iter()
-        .chain(BENIGN_TEXT_NAMES)
-        .any(|e| name_on(parts, e))
+    // The same trailing-parts rule `credential_key` applies (round 8,
+    // N13): `…status.code`/`…exit.code` are operational at any depth —
+    // `rpc.grpc.status_code: 0` keeps like `http.status_code` does. The
+    // rule reads the RUN's own parts: a space-joined `the status code`
+    // is words, not a namespace, and still dies (round 7, N1).
+    let tail =
+        |a: &[u8], b: &[u8]| run.len() >= 2 && run[run.len() - 2] == a && run[run.len() - 1] == b;
+    tail(b"status", b"code")
+        || tail(b"exit", b"code")
+        || NON_CREDENTIAL_NAMES
+            .iter()
+            .chain(BENIGN_TEXT_NAMES)
+            .any(|e| name_on(joined, e))
 }
 
 /// The segment's last part is a URL scheme — `dial redis://…` still
@@ -1076,20 +1141,30 @@ fn match_secret(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
     // entry), but `the status code` is a different name and loses its
     // value like anything unlisted.
     if i == 0 || !is_key_byte(bytes[i - 1]) {
-        let key_len = rest
-            .iter()
-            .take(64)
-            .take_while(|b| is_key_byte(**b))
-            .count();
+        // The WHOLE name is measured (round 8, N9): input is at most 512
+        // bytes, so a cap cannot hide a separator — a 72-byte dotted
+        // name still ends at its own `=` and its value still dies.
+        let key_len = rest.iter().take_while(|b| is_key_byte(**b)).count();
         if key_len > 0 {
+            let run_parts: Vec<Vec<u8>> = key_parts(&rest[..key_len])
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .collect();
             let name = segment_name(bytes, i, key_len);
             // A scheme exempts before `://` only — `https://h.io` keeps,
             // `access_token://0_aa` and `https: foo` both lose the value
             // (review round 7, N1).
-            if !(benign_text_name(&name)
+            if !(benign_text_name(&run_parts, &name)
                 || scheme_name(&name) && rest[key_len..].starts_with(b"://"))
                 && let Some((keep, len)) = secret_value(&rest[..key_len], &rest[key_len..])
             {
+                // A name that is itself a credential shape — a PAT or a
+                // long base64 token wearing `=` as padding — is no name:
+                // `a0aa…=used` would keep the token as a kept name, so it
+                // dies with its value (round 8, proptest).
+                if !secret_spans(&rest[..key_len]).is_empty() {
+                    return Some((0, i + key_len + len));
+                }
                 return Some((key_len + keep, i + key_len + len));
             }
         }
@@ -1327,10 +1402,9 @@ mod tests {
                 "got bearer abcdefgh12345678 back",
                 "got bearer [redacted] back",
             ),
-            (
-                "url?password=hunter2&x=1",
-                "url?password=[redacted]&x=[redacted]",
-            ),
+            // A value ends at whitespace only (round 8): `&x=1` is
+            // inside the credential's span, not a second segment.
+            ("url?password=hunter2&x=1", "url?password=[redacted]"),
             ("api_key: \"zzz-top\"", "api_key: \"[redacted]\""),
         ];
         for (input, want) in cases {
@@ -1397,10 +1471,12 @@ mod tests {
                 "Cookie: theme=dark; connect.sid=abc123",
                 "Cookie: [redacted]",
             ),
-            // A secret key's JSON object value is the whole object.
+            // A secret key's JSON object value is the whole object — and
+            // an unquoted value ends at whitespace only (round 8), so the
+            // line's own closing brace is inside the credential's span.
             (
                 "got {\"secret\": {\"value\":\"hunter2\"}}",
-                "got {\"secret\": [redacted]}",
+                "got {\"secret\": [redacted]",
             ),
         ] {
             assert_eq!(redact(input).as_deref(), Some(want), "input: {input}");
@@ -1432,10 +1508,11 @@ mod tests {
         let text = r#"{"url":"https://a.io/token?client_secret=Zq81aa","user":"ana@x.io"}"#;
         let out = redact(text).unwrap_or_else(|| panic!("{text:?} must redact"));
         assert!(!out.contains("Zq81aa"), "{text:?} → {out:?}");
-        assert!(
-            out.contains("ana@x.io"),
-            "the email is not a credential: {out:?}"
-        );
+        // An unquoted credential value ends at whitespace only (round 8):
+        // the rest of the JSON line — the quote, the `user` pair and the
+        // email inside it — is inside the credential's own span. The
+        // email is no credential on its own: alone, nothing redacts.
+        assert_eq!(redact(r#"{"user":"ana@x.io"}"#), None);
         // A real userinfo password still dies, / ? # inside included (S1-2) —
         // and under round 7 its `c=` takes the host tail with it.
         assert_eq!(
@@ -1503,11 +1580,12 @@ mod tests {
             redact(r#"{"auth": ["hunter2", "hunter3"]}"#).as_deref(),
             Some(r#"{"auth": [redacted]}"#)
         );
-        // N7c (reviewed): `,` and `;` are credential bytes, not separators —
-        // an unquoted value ends at whitespace, a quote or `&` only.
+        // N7c + round 8: `,` `;` `&` and quotes are credential bytes —
+        // an unquoted value ends at whitespace ONLY, so the whole tail
+        // is inside the one span (`password=hunter&2xyz` keeps nothing).
         assert_eq!(
             redact("password=hunter2,theme=dark;sid=abc123&x=1").as_deref(),
-            Some("password=[redacted]&x=[redacted]")
+            Some("password=[redacted]")
         );
         // N7d: a bare lowercase-hex run is a credential shape at 40+ chars —
         // a commit-length SHA is the accepted cost (hashes name nothing a

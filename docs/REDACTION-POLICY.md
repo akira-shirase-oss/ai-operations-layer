@@ -67,12 +67,17 @@ an error message carries with no credential interpretation:
 - `method`, `route`, `path`, `url` — request vocabulary.
 - `host`, `port` — endpoint vocabulary.
 - `attempt`, `retry`, `count`, `timeout`, `duration` — scheduling words.
-- `id`, `name`, `job`, `message`, `user` — entity words.
-- `key` — a lone `key=x` is a map lookup (`cache key=article:42`), not a
-  credential name; any *compound* `*key` name is a different name and
-  dies.
+- `job`, `message`, `user` — entity words.
 - `sha256` — digest labels keep digests (`sha256: <hex>` is a content
   identifier, not a credential).
+
+`key`, `id` and `name` are **not** benign alone (round 8, N8/N11): each
+is also a JOINABLE_TAIL, so a benign lone entry unlocked the tail of a
+credential name isolated by punctuation — `api, key: X`, `"api" key: X`,
+`api -- key=X`, `?key=X` — and `key=X`/`id=X`/`name=X` are exactly the
+shapes a token wears. Two-part entries (`cache key`, `public key`,
+`session id` is **not** one — `session id` is a credential name) stay or
+die on their own declaration, never on the tail word's.
 
 Multi-word names (`NON_CREDENTIAL_NAMES` ∪ `BENIGN_TEXT_NAMES`), each
 declared non-credential for the identifier roles too:
@@ -100,14 +105,37 @@ adding a name is a policy change, and mutant
 
 ### Escapes: decodable or dead (round 7, N2)
 
-`%XX` is the only encoding the scanner decodes (bounded passes). Any
-other escape form — `%u`, `&#…;`, `&name;`, `\x`, `\u`, NUL, a literal
-`\`, or residue a decode pass produces (`%25u` → `%u`) — is
-undecodable-by-contract, so the **whole field** dies as `[redacted]`,
-name and all. Span-level work once stored `password[redacted]hunter2`
-beside a marker; the whole-field wipe removes the ambiguity class
-entirely. A `<scheme>://` URL is exempt only for a listed scheme —
-`access_token://x` is a credential in scheme's clothing.
+`%XX` is the only encoding the scanner decodes (bounded passes), and
+the decoded bytes must be **valid UTF-8** — an overlong `%C0%BA` wipes
+the field too (round 8, N10). Any other escape form — `%u`, `&#…;`,
+`&name;`, `\x`, `\u`, `\U`, `\` + a digit (octal / CSS), `\` + a hex
+digit, `\N{…}` (named escapes), NUL, or residue a decode pass produces
+(`%25u` → `%u`) — is undecodable-by-contract, so the **whole field**
+dies as `[redacted]`, name and all. Span-level work once stored
+`password[redacted]hunter2` beside a marker; the whole-field wipe
+removes the ambiguity class entirely. A `<scheme>://` URL is exempt
+only for a listed scheme — `access_token://x` is a credential in
+scheme's clothing.
+
+### Separators, padding and name bounds (round 8, N9/N10)
+
+- `:` and `=` separate; the fullwidth `：` (U+FF1A) and `＝` (U+FF1D) a
+  copy-paste can carry separate too — each is three UTF-8 bytes and the
+  parser counts them as one separator.
+- Space, tab, CR and LF pad a separator on either side; `)`, `]` and
+  `}` pad a name's right edge, so a bracketed `secret (key): X` still
+  parses as a `key` pair. A `->`, `|` or bare space is **not** a
+  separator — `password -> hunter2` has no pair at all and keeps
+  (nothing keyed to redact).
+- The whole name is measured before the separator is read — the input
+  is bounded at 512 bytes, so no cap hides a separator; a 72-byte
+  dotted name still reaches its `=` and a name the scanner cannot
+  measure is non-benign.
+- An unquoted value ends at **whitespace only**: `password=hunter&2xyz`
+  is one credential span and `2xyz` dies inside it — `&`, `,`, `;` and
+  quotes are credential bytes, not boundaries.
+- A name that is itself credential-shaped — a PAT or long base64 token
+  wearing `=` as padding — is no name: the whole pair dies.
 
 ### Identifier roles and the same closed list
 
@@ -119,6 +147,17 @@ identifiers, while `backup_code`, `one_time_code`, `stripe_key`,
 CLI, withhold as attributes even behind the CLI's back, and refuse as
 identifiers (never rewritten — a refused identifier is a `400`, not a
 `[redacted]` that would corrupt what the caller reads back).
+
+Two families keep at **any namespace depth** (round 8, N13): a name
+whose trailing parts are `status code` or `exit code` —
+`http.response.status_code`, `rpc.grpc.status_code`,
+`db.response.status_code`, `process.exit.code` — because OTel and
+process telemetry emit these as plain outcome codes. The rule reads
+trailing PARTS, not a suffix, so `http.status_code:` matches and
+`status_code:` alone matches, but `verification.code` and
+`backup.code` still refuse. In free text the same tail keeps only
+inside one namespace run — a space-joined `the status code` is words,
+not a namespace, and still dies.
 
 ## Corpus migration — two tiers
 
@@ -174,6 +213,21 @@ is a bug regardless of shape.
   (`undecodable_escape` answers `false`) must red on the same test.
 - **identifier credential refuses** — the N-E set; mutant
   `identifier-credential-stored` (the `k:v` tail rule removed) must red.
+- **joinable tails are never benign alone** (round 8, N8/N11) — mutants
+  `tail-words-benign` (`key`/`id`/`name` back on the list) and
+  `join-removed` (the left-word join deleted) must red.
+- **the whole name is measured** (N9) — mutant `name-cap-restored`
+  (the 64-byte `take`/`min` restored on both paths) must red.
+- **unknown padding, separators and escape classes die** (N10) —
+  mutants `padding-collapsed` (tab/CR/LF/`)]}` off `is_quoting`),
+  `fullwidth-not-separator` (`：`/`＝` unread), `utf8-not-checked`
+  (decoded bytes unchecked) and `value-ends-at-amp` (the value stops at
+  `&`) must red.
+- **namespaced codes keep by trailing parts** (N13) — mutant
+  `namespaced-codes-refused` (whole-name match restored) must red.
+- **the digit-tail port cap is five** — mutant `digit-tail-uncapped`
+  (the `<= 5` bound alone removed) must red; the redrawn form no longer
+  duplicates `identifier-credential-stored`.
 
 ## What it removes from the heuristics
 

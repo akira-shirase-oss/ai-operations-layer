@@ -13,3 +13,4 @@ cc a2b9296d1e28291e00210991c3453ff671095d5e477a7497005f84c79ff40461 # shrinks to
 cc d0c24cfb05747498930153c87bc5b10bf170f2d1856622759d4eb27b73bf5546 # shrinks to token = "/aa00a0a/A0A0+Aaa0a00++aa/a0A0a00"
 cc ceceab1e9927ee0b3b022956836b286a23978bdb4ad45ec6f45bad8613d0a48d # shrinks to token = "++++aaA+aaa0aA+0aA0aa+a0Aa+0Aa0a"
 cc 0f7f4c65ee68ef0954f4ae1cf3bd61c6dff920e3e4c911c808a24cecc08b92ad # shrinks to token = "a0_Aaa0Aaa-0-A_aA-a_aaa_AA0_0AaA"
+cc 15c2b6984a1f876854ae57347a75c61bde9aa9215ab8cb110e06b3a5c1133444 # shrinks to token = "a0aaAA00AAaA00aAaAa0aaaa0A0aaAAA="

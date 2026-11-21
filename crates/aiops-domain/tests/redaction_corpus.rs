@@ -47,14 +47,11 @@ const KEYED_REDACT: &[(&str, &str)] = &[
     ("password=hunter2", "password=[redacted]"),
     ("api_key: \"zzz-top\"", "api_key: \"[redacted]\""),
     ("secret: mykey123", "secret: [redacted]"),
-    // An unquoted value stops only at whitespace, a quote or `&` — `,` and
-    // `;` are part of the credential, not separators (N7c). `x` is not a
-    // benign name either, so its value dies beside the password's.
+    // An unquoted value ends at whitespace only (round 8): `,`, `;`,
+    // `&` and quotes are all credential bytes, never separators — `&x=1`
+    // is inside the password's span, not a second segment.
     ("password=Zq8,kLm;Pw", "password=[redacted]"),
-    (
-        "url?password=hunter2&x=1",
-        "url?password=[redacted]&x=[redacted]",
-    ),
+    ("url?password=hunter2&x=1", "url?password=[redacted]"),
     // A credential inside a JSON container reaches to the value's end, not
     // the first bracket it sees (NF2).
     (
@@ -69,8 +66,10 @@ const KEYED_REDACT: &[(&str, &str)] = &[
     // Minified JSON: an `@` inside an email is not userinfo; the keyed secret
     // beside it still dies (N1).
     (
+        // The unquoted credential value runs to whitespace (round 8): the
+        // JSON tail — quote, `user` pair, closing brace — is inside it.
         "{\"url\":\"https://a.io/token?client_secret=Zq81aa\",\"user\":\"ana@x.io\"}",
-        "{\"url\":\"https://a.io/token?client_secret=[redacted]\",\"user\":\"ana@x.io\"}",
+        "{\"url\":\"https://a.io/token?client_secret=[redacted]",
     ),
     // Header-keyed secret text: `Authorization` and `Cookie` name credentials
     // — the whole value dies whatever the scheme (review corpus class).
@@ -167,7 +166,9 @@ const KEYED_REDACT: &[(&str, &str)] = &[
     ("code: 482913", "code: [redacted]"),
     // A kept value is still scanned — a nested `name:value` is judged
     // by its own name, so `article:42` dies inside a benign `key=…`.
-    ("key=article:42", "key=article:[redacted]"),
+    // (`key` itself is no benign word since round 8: `key=article:42`
+    // is a credential-shaped name and the whole value dies.)
+    ("key=article:42", "key=[redacted]"),
     (
         "cache key=article:42 missed",
         "cache key=article:[redacted] missed",
@@ -200,6 +201,215 @@ const KEYED_REDACT: &[(&str, &str)] = &[
     // shape but because `password…` text hides a credential (N2, S3):
     // the value of a non-benign name, percent-free, is the run itself.
     ("secret: cGFzc3dvcmQ9aHVudGVyMg==", "secret: [redacted]"),
+    // ── Review round 8 probe corpus (r8-probes/t1–t6) ────────────────
+    // N8 + N11: `key`, `id`, `name` left the benign list — a joinable
+    // tail is never benign alone, so every spelling that isolates one
+    // dies: after a `:`/`=` value, after punctuation, after a quote.
+    ("api key: X", "api key: [redacted]"),
+    ("session id=X", "session id=[redacted]"),
+    ("private key: X", "private key: [redacted]"),
+    ("secret key=X", "secret key=[redacted]"),
+    ("?key=X", "?key=[redacted]"),
+    ("\"api\" key: X", "\"api\" key: [redacted]"),
+    ("api, key: X", "api, key: [redacted]"),
+    ("api -- key=X", "api -- key=[redacted]"),
+    ("reason=api key: hunter2", "reason=api key: [redacted]"),
+    ("error: api key: hunter2", "error: api key: [redacted]"),
+    (
+        "error: invalid api key: hunter2",
+        "error: invalid api key: [redacted]",
+    ),
+    (
+        "message: secret key=hunter2",
+        "message: secret key=[redacted]",
+    ),
+    (
+        "status: session id: hunter2",
+        "status: session id: [redacted]",
+    ),
+    ("error: session id=hunter2", "error: session id=[redacted]"),
+    // `failed`/`rejected`/`denied`/`auth` are non-benign names too: their
+    // `:`-value (`api`, `API`, `access`, `session`) dies, then the bare
+    // `key`/`id` name's own value dies.
+    (
+        "failed: client name: hunter2",
+        "failed: [redacted] name: [redacted]",
+    ),
+    (
+        "auth failed: api key: hunter2",
+        "auth failed: [redacted] key: [redacted]",
+    ),
+    (
+        "request rejected: API key=hunter2",
+        "request rejected: [redacted] key=[redacted]",
+    ),
+    (
+        "denied: access key: hunter2",
+        "denied: [redacted] key: [redacted]",
+    ),
+    ("auth: session id=hunter2", "auth: [redacted] id=[redacted]"),
+    ("key: hunter2", "key: [redacted]"),
+    ("invalid key=hunter2", "invalid key=[redacted]"),
+    ("id=hunter2", "id=[redacted]"),
+    ("id: req-42", "id: [redacted]"),
+    ("name: publish", "name: [redacted]"),
+    ("name=hunter2", "name=[redacted]"),
+    ("key=article-42", "key=[redacted]"),
+    // A `key`/`id`/`code` word in VALUE position of a benign name still
+    // loses its own pair — `zip`/`api` stay `error`'s value and `code`
+    // alone is not benign (the join may not steal a value).
+    ("error: zip code: 482913", "error: zip code: [redacted]"),
+    (
+        "error: one time code: 482913",
+        "error: one time code: [redacted]",
+    ),
+    ("error=secret key: hunter2", "error=secret key: [redacted]"),
+    ("secret / key: hunter2", "secret / key: [redacted]"),
+    ("secret (key): hunter2", "secret (key): [redacted]"),
+    ("api's key: hunter2", "api's key: [redacted]"),
+    ("\"api\" key: hunter2", "\"api\" key: [redacted]"),
+    ("api\tkey: hunter2", "api\tkey: [redacted]"),
+    ("error: api  key: hunter2", "error: api  key: [redacted]"),
+    ("user=admin:hunter2", "user=admin:[redacted]"),
+    // A credential shape inside a kept (benign) value still dies —
+    // the value is only exempt from the NAME's judgement, not the scan.
+    ("status: sk-live-abcdefgh12345678", "status: [redacted]"),
+    ("port: AKIAABCDEFGH12345678", "port: [redacted]"),
+    (
+        "status=200 password=hunter2",
+        "status=200 password=[redacted]",
+    ),
+    (
+        "status=200,password=hunter2",
+        "status=200,password=[redacted]",
+    ),
+    (
+        "error_message=\"password=hunter2\"",
+        "error_message=\"[redacted]\"",
+    ),
+    // N10: tab/CR/LF pad a separator like a space; fullwidth `：`/`＝`
+    // separate like `:`/`=`; `=>` is the Ruby form.
+    ("password => hunter2", "password => [redacted]"),
+    ("password\t=\thunter2", "password\t=\t[redacted]"),
+    ("password:\thunter2", "password:\t[redacted]"),
+    ("password:\nhunter2", "password:\n[redacted]"),
+    ("password: \nhunter2", "password: \n[redacted]"),
+    ("password：hunter2", "password：[redacted]"),
+    ("password＝hunter2", "password＝[redacted]"),
+    ("password = hunter2", "password = [redacted]"),
+    ("password\\:hunter2", "password\\:[redacted]"),
+    ("password\\=hunter2", "password\\=[redacted]"),
+    // N10: undecodable escape forms wipe the field whole — `\x`, `\u`,
+    // `\U`, octal `\072`, CSS `\3a`, named `\N{…}`, NUL, entities,
+    // overlong UTF-8, and every nesting of them.
+    ("password%U003Ahunter2", "[redacted]"),
+    ("password&#61hunter2", "[redacted]"),
+    ("password&#X3A;hunter2", "[redacted]"),
+    ("password&colon;hunter2", "[redacted]"),
+    ("password&COLON;hunter2", "[redacted]"),
+    ("password&equals;hunter2", "[redacted]"),
+    ("password\\X3Ahunter2", "[redacted]"),
+    ("password\\u{3a}hunter2", "[redacted]"),
+    ("password\\u003ahunter2", "[redacted]"),
+    ("password\\U0000003Ahunter2", "[redacted]"),
+    ("password\\072hunter2", "[redacted]"),
+    ("password\\3a hunter2", "[redacted]"),
+    ("password\\N{COLON}hunter2", "[redacted]"),
+    ("password\0:hunter2", "[redacted]"),
+    ("password\0hunter2", "[redacted]"),
+    ("password\\0:hunter2", "[redacted]"),
+    ("password%5Cx3ahunter2", "[redacted]"),
+    ("password%5cX3Ahunter2", "[redacted]"),
+    ("password%26%2361;hunter2", "[redacted]"),
+    ("password%2526%2523x3a;hunter2", "[redacted]"),
+    ("password%252525253Ahunter2", "[redacted]"),
+    ("password%C0%BAhunter2", "[redacted]"),
+    ("password%E0%80%BAhunter2", "[redacted]"),
+    ("password%C0%BA hunter2", "[redacted]"),
+    // A fullwidth separator ARRIVES percent-encoded too — `%EF%BC%9A`
+    // decodes to `：` and separates in the decoded view.
+    ("password%EF%BC%9Ahunter2", "password%EF%BC%9A[redacted]"),
+    ("password%09=%09hunter2", "password%09=[redacted]"),
+    ("password%0A:hunter2", "password%0A:[redacted]"),
+    ("password:%0Ahunter2", "password:[redacted]"),
+    ("password:%09hunter2", "password:[redacted]"),
+    // The escape wipe costs real text its field: a Windows path's `\x`
+    // or `\a`, a `\u00e9` in JSON — fail-closed accepts the collateral.
+    ("C:\\xampp\\php: status 500", "[redacted]"),
+    ("C:\\Users\\ana\\app.log: open failed", "[redacted]"),
+    ("{\"detail\":\"caf\\u00e9 not found\"}", "[redacted]"),
+    // N9: the whole name is measured — 512-byte input cannot hide a
+    // separator behind a cap — so a >64-byte name still loses its value.
+    (
+        "spring.cloud.azure.active-directory.credential.client-secret.value=hunter2",
+        "spring.cloud.azure.active-directory.credential.client-secret.value=[redacted]",
+    ),
+    (
+        "com.example.platform.integration.payments.gateway.merchant.password=hunter2",
+        "com.example.platform.integration.payments.gateway.merchant.password=[redacted]",
+    ),
+    (
+        concat!(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "_password=hunter2"
+        ),
+        concat!(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "_password=[redacted]"
+        ),
+    ),
+    (
+        concat!(
+            "Xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "password=hunter2"
+        ),
+        concat!(
+            "Xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "password=[redacted]"
+        ),
+    ),
+    // A credential value ends at whitespace only — `&`, `,`, `;`, `"` are
+    // inside it. `password=hunter&2xyz` keeps nothing after `=`.
+    ("password=hunter&2xyz", "password=[redacted]"),
+    (
+        "status=\"ok password=hunter2\"",
+        "status=\"ok password=[redacted]",
+    ),
+    (
+        "status: ok password: \"hunter2\"",
+        "status: ok password: \"[redacted]\"",
+    ),
+    (
+        "host=db:5432 user=svc password=hunter2",
+        "host=db:[redacted] user=svc password=[redacted]",
+    ),
+    (
+        "password=\"hun\"ter2xyz\"",
+        "password=\"[redacted]\"ter2xyz\"",
+    ),
+    ("access_token://hunter2", "access_token:[redacted]"),
+    ("https: hunter2", "https: [redacted]"),
+    (
+        "https://h.io/x?password=hunter2",
+        "https://h.io/x?password=[redacted]",
+    ),
+    (
+        "redis://:hunter2@cache:6379",
+        "redis://:[redacted]@cache:[redacted]",
+    ),
+    (
+        "redis://hunter2@cache:6379",
+        "redis://hunter2@cache:[redacted]",
+    ),
+    (
+        "postgres://user:hunter2@db/x",
+        "postgres://user:[redacted]@db/x",
+    ),
+    ("postgres://hunter2:x@db/x", "postgres://hunter2:[redacted]"),
+    (
+        "url: https://h.io/x?key=hunter2",
+        "url: https://h.io/x?key=[redacted]",
+    ),
 ];
 
 /// The measured backstop tier: unkeyed text where no schema or key name can
@@ -808,7 +1018,6 @@ const MUST_KEEP: &[&str] = &[
     "attempt: 2 of 3",
     "retry: later",
     "duration_ms: 42",
-    "key=article-42",
     "cache key=user:42 missed",
     "url: https://hooks.example.com/ingest",
     "timeout: 30s",
@@ -818,9 +1027,47 @@ const MUST_KEEP: &[&str] = &[
     "job: req-7",
     "message: done",
     "path: /var/log/x.log",
-    "id: req-42",
     "user: ana",
-    "name: publish",
+    // ── Review round 8 probe corpus (r8-probes/t1–t6) ────────────────
+    // The benign names keep under the closed list — `key`, `id`, `name`
+    // are off it (N8+N11), the rest stay.
+    "status: hunter2",
+    "host=aws_secret_hunter2",
+    "error_code=hunter2",
+    "exit code: hunter2",
+    "http.status_code=hunter2",
+    "status code: 482913",
+    "zip code: 482913",
+    "postal code=hunter2",
+    "public key: hunter2",
+    "cache key=hunter2",
+    "duration ms: hunter2",
+    "path=/x/hunter2",
+    "{\"status\":\"hunter2\"}",
+    // A scheme is exempt before `://` — `mysql://hunter2` reads `hunter2`
+    // as a host, `https://hunter2` likewise (accepted benign, probe t4).
+    "https://hunter2",
+    "mysql://hunter2",
+    // A credential word with NO separator names nothing — `->`, `|`,
+    // ` - `, a word and a bare tab are not separators, and a 7-char
+    // `Bearer`/`token` tail is under the run floor (documented boundary).
+    "password -> hunter2",
+    "password|hunter2",
+    "password\thunter2",
+    "password - hunter2",
+    "password is hunter2",
+    "token hunter2",
+    "got Bearer hunter2 back",
+    // `&colon` with no `;` is literal text, not an entity — and a field
+    // that decodes to `passwordu003Ahunter2` never grows a separator.
+    "password&colon hunter2",
+    "password%2575003Ahunter2",
+    // Run shapes under the floor or single-case only: a 40-char
+    // lowercase+digit run, all-caps+digit, and 31 mixed all keep —
+    // the residual the corpus measures (probe t6).
+    "retry with kq7vz2m9xw4pl8rt3nb6yc1hd5gs0fj2ak9wq4ze then fail",
+    "retry with KQ7VZ2M9XW4PL8RT3NB6YC1HD5GS0FJ2AK9WQ4ZE then fail",
+    "retry with Kq7Vz2M9xW4pL8rT3nB6yC1hD5gS0fJ then fail",
 ];
 
 /// sha256 digests are content identifiers, not credentials (NF3): both the
@@ -1238,14 +1485,28 @@ fn identifier_fields() {
         );
     }
     // …and the N6 operational names keep as identifiers (a Kafka record
-    // key, an S3 object key, `bypass`, `compass`).
+    // key, an S3 object key, `bypass`, `compass`) — as do namespaced
+    // `…status_code` / `…exit.code` names at ANY depth (round 8, N13):
+    // `http.response.status_code` is operational, not a credential.
     for input in [
         "messaging.kafka.message.key:rec-42",
         "aws.s3.key:obj/2026/report",
         "bypass:main",
         "compass:prod",
+        "http.response.status_code:200",
+        "rpc.grpc.status_code:0",
+        "db.response.status_code:42",
+        "process.exit.code:1",
     ] {
         assert!(!looks_like_secret(input, "name"), "keep: {input}");
+    }
+    // …while other `*code` tails still refuse — `verification.code` and
+    // `backup.code` are credentials at any depth (round 8, N13).
+    for input in ["verification.code:x", "backup.code:x", "rpc.backup.code:x"] {
+        assert!(
+            looks_like_secret(input, "name"),
+            "credential-named: {input}"
+        );
     }
 }
 

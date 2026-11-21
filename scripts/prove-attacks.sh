@@ -26,6 +26,11 @@ export AIOPS_DATABASE_URL="$DATABASE_URL"
 
 MUT=crates/aiops-server/tests/attacks/mutants.py
 
+# .scratch holds the run's logs and the mutants' file backups — create it
+# before anything writes into it so a fresh clone's baseline is not a
+# misleading "log file missing" failure (review round 8, N12).
+mkdir -p .scratch
+
 fail() {
     echo "prove-attacks: FAIL — $*" >&2
     exit 1
@@ -48,6 +53,12 @@ if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
     git status --short >&2
     exit 1
 fi
+
+# Stale file backups from an interrupted run are not evidence of the
+# current tree — mutants.py keeps an existing backup rather than
+# re-snapshotting, so a leftover would restore OLD bytes over the real
+# file. Clear them now that the tree is known clean (review round 8, N12).
+rm -rf .scratch/mutants-backup
 
 # An applied mutant is restored on ANY exit — a killed run must not leave a
 # mutated security file in the shared tree (review round 7, N3).
@@ -150,8 +161,16 @@ for name in "${names[@]}"; do
     tests=()
     for t in $(tests_for "$name"); do tests+=("$t"); done
     echo "prove-attacks: mutant $name → must red: ${tests[*]}"
-    mut apply "$name" || { failed=1; continue; }
+    # Mark applied BEFORE apply: a multi-edit mutant whose second anchor
+    # drifted leaves the first edit in the tree, and only the trap's
+    # restore (which reads `applied`) can undo it (review round 8, N12).
     applied=$name
+    if ! mut apply "$name"; then
+        echo "prove-attacks: FAIL — apply of $name failed mid-mutant; partial edits restored"
+        restore_applied
+        failed=1
+        continue
+    fi
     status=0
     cargo test -p aiops-server --test attacks -- "${tests[@]}" >.scratch/prove-"$name".log 2>&1 || status=$?
     mut restore "$name" || fail "restore of $name failed — the tree may be mutated"

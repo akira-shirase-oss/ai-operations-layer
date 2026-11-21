@@ -10,6 +10,7 @@ stays green under its mutant is a suite bug, not a pass.
 """
 
 import hashlib
+import shutil
 import sys
 from pathlib import Path
 
@@ -576,8 +577,8 @@ MUTANTS = {
         [
             e(
                 D / "policy.rs",
-                "            if !(benign_text_name(&name)",
-                "            if !(benign_text_name(&name) || true",
+                "            if !(benign_text_name(&run_parts, &name)",
+                "            if !(benign_text_name(&run_parts, &name) || true",
             )
         ],
         [
@@ -691,8 +692,10 @@ MUTANTS = {
         ],
         ["a_commit_sha_and_a_hex_trace_id_are_identifiers"],
     ),
-    # Review round 5, finding 5: the `:`-tail keep is ONE digit piece under
-    # a non-credential last part — an uncapped per-piece count admits PINs.
+    # Review round 5, finding 5 + round 8, N12: the `:`-tail digit cap is
+    # five bytes — drop ONLY the cap (the previous redraw also removed
+    # `last_is_credential`, duplicating identifier-credential-stored)
+    # and a six-digit PIN under a non-credential name stores as a port.
     "digit-tail-uncapped": (
         [
             e(
@@ -700,16 +703,10 @@ MUTANTS = {
                 """        let port_tail = !last_is_credential
             && !tail.is_empty()
             && tail.len() <= 5
-            && tail.iter().all(u8::is_ascii_digit);
-        !(state_tail || port_tail)""",
-                """        !(state_tail
-            || last_is_credential
-            || tail
-                .split(|b| matches!(b, b':' | b'.' | b'-' | b'_' | b'/'))
-                .all(|p| {
-                    STATE_WORDS.contains(&p)
-                        || (p.len() <= 5 && !p.is_empty() && p.iter().all(u8::is_ascii_digit))
-                }))""",
+            && tail.iter().all(u8::is_ascii_digit);""",
+                """        let port_tail = !last_is_credential
+            && !tail.is_empty()
+            && tail.iter().all(u8::is_ascii_digit);""",
             )
         ],
         ["pin_tails_and_new_credential_keys_still_refuse"],
@@ -825,10 +822,7 @@ MUTANTS = {
                 """    let _ = NON_CREDENTIAL_NAMES;""",
             )
         ],
-        [
-            "the_default_attribute_surface_survives_code",
-            "credential_codes_refuse_and_operational_keys_opt_in",
-        ],
+        ["credential_codes_refuse_and_operational_keys_opt_in"],
     ),
     # Review round 6, A3 follow-up + round 7, N1: a credential `*code` key
     # makes a digit tail a PIN — checking only the bare last part lets
@@ -1015,56 +1009,174 @@ MUTANTS = {
     # Review round 7, N2: only `%XX` decodes — every other escape form
     # fails the whole field. Answering `false` always stores
     # `password%u003Ahunter2` verbatim.
+    # Review round 7, N2 + round 8, N10: only plainly-decodable `%XX` is
+    # processed — every other escape form (`%u`, `&#…;`, `&name;`, `\x`,
+    # `\u`, `\U`, octal `\072`, CSS `\3a`, `\N{…}`, NUL) wipes the field
+    # whole. An undecodable_escape that never fires stores them all.
     "escape-forms-pass": (
         [
             e(
                 D / "policy.rs",
                 """fn undecodable_escape(bytes: &[u8]) -> bool {
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                if matches!(bytes.get(i + 1), Some(b'u' | b'U')) {
-                    return true;
-                }
-                i += 1;
-            }
-            b'\\\\' => {
-                if matches!(bytes.get(i + 1), Some(b'x' | b'X' | b'u' | b'U')) {
-                    return true;
-                }
-                i += 1;
-            }
-            b'&' => {
-                // `&#…;` numeric/hex entities — `&#` is never plain text.
-                if bytes.get(i + 1) == Some(&b'#') {
-                    return true;
-                }
-                // `&name;` named entities: letters only, bounded like the
-                // real vocabulary (`&colon;`, `&amp;`). An unclosed `&`
-                // or a non-letter run is literal text and keeps.
-                let name = bytes[i + 1..]
-                    .iter()
-                    .take(16)
-                    .take_while(|b| b.is_ascii_alphabetic())
-                    .count();
-                if name > 0 && bytes.get(i + 1 + name) == Some(&b';') {
-                    return true;
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    false
-}""",
+    let mut i = 0;""",
                 """fn undecodable_escape(bytes: &[u8]) -> bool {
-    let _ = bytes;
-    false
-}""",
+    let mut i = bytes.len();""",
             )
         ],
-        ["non_benign_names_and_bad_escapes_lose_the_field"],
+        [
+            "non_benign_names_and_bad_escapes_lose_the_field",
+            "allowlist_tails_long_names_and_new_separators",
+        ],
+    ),
+    # Review round 8, N8+N11: `key`, `id`, `name` left BENIGN_WORDS — a
+    # joinable tail is never benign alone. Putting them back re-admits
+    # `?key=X`, `session id=X`, `client name: X` verbatim.
+    "tail-words-benign": (
+        [
+            e(
+                D / "policy.rs",
+                """    "attempt", "count", "duration", "error", "host", "job", "message", "method", "path", "port",""",
+                """    "attempt", "count", "duration", "error", "host", "id", "job", "key", "message", "method", "name", "path", "port",""",
+            )
+        ],
+        ["allowlist_tails_long_names_and_new_separators"],
+    ),
+    # Review round 8, N8: `status code`, `cache key`, `public key` keep
+    # ONLY because the left-word join builds the two-part name the closed
+    # list matches — remove the join and every benign spaced name dies
+    # (the keep side of the allowlist goes red, not the die side).
+    "join-removed": (
+        [
+            e(
+                D / "policy.rs",
+                """    if parts
+        .last()
+        .is_some_and(|p| JOINABLE_TAILS.iter().any(|t| p.as_slice() == t.as_bytes()))
+    {""",
+                """    if parts
+        .last()
+        .is_some_and(|p| p.is_empty() && JOINABLE_TAILS.is_empty())
+    {""",
+            )
+        ],
+        [
+            "non_benign_names_and_bad_escapes_lose_the_field",
+            "the_default_attribute_surface_survives_code",
+        ],
+    ),
+    # Review round 8, N9: the whole name is measured — input is capped at
+    # 512 bytes, so a name cannot hide its separator behind a cap. The
+    # 64-byte cap returns on BOTH the free-text and identifier paths.
+    "name-cap-restored": (
+        [
+            e(
+                D / "policy.rs",
+                """        let key = &rest[..key_len];
+        if !credential_key(key) {""",
+                """        let key = &rest[..key_len.min(64)];
+        if !credential_key(key) {""",
+            ),
+            e(
+                D / "policy.rs",
+                """        let key_len = rest.iter().take_while(|b| is_key_byte(**b)).count();
+        if key_len > 0 {
+            let run_parts: Vec<Vec<u8>> = key_parts(&rest[..key_len])""",
+                """        let key_len = rest.iter().take(64).take_while(|b| is_key_byte(**b)).count();
+        if key_len > 0 {
+            let run_parts: Vec<Vec<u8>> = key_parts(&rest[..key_len])""",
+            ),
+        ],
+        [
+            "allowlist_tails_long_names_and_new_separators",
+            "pin_tails_and_new_credential_keys_still_refuse",
+        ],
+    ),
+    # Review round 8, N10: tab/CR/LF pad a separator like a space, and a
+    # name may close a bracket before its `:` — `(key): x`. Restore the
+    # old padding set and `password:\tx` / `secret (key): x` keep.
+    "padding-collapsed": (
+        [
+            e(
+                D / "policy.rs",
+                """        b' ' | b'\\t' | b'\\r' | b'\\n' | b'"' | b'\\'' | b'\\\\' | b')' | b']' | b'}'""",
+                """        b' ' | b'"' | b'\\'' | b'\\\\'""",
+            )
+        ],
+        ["allowlist_tails_long_names_and_new_separators"],
+    ),
+    # Review round 8, N10: fullwidth `：`/`＝` separate like their ASCII
+    # forms on both the free-text and the identifier path — remove them
+    # and `password：x` / `password＝x` store verbatim.
+    "fullwidth-not-separator": (
+        [
+            e(
+                D / "policy.rs",
+                """        let sep_len = if rest[key_len..].starts_with("：".as_bytes())
+            || rest[key_len..].starts_with("＝".as_bytes())""",
+                """        let sep_len = if rest[key_len..].starts_with(b"\\xEE")
+            || rest[key_len..].starts_with(b"\\xEE")""",
+            ),
+            e(
+                D / "policy.rs",
+                """    } else if after[j..].starts_with("：".as_bytes()) || after[j..].starts_with("＝".as_bytes()) {
+        // Fullwidth `：`/`＝` separate like their ASCII forms — a
+        // copy-pasted `password：hunter2` is still a keyed credential
+        // (round 8, N10).
+        3""",
+                """    } else if after[j..].starts_with(b"\\xEE") || after[j..].starts_with(b"\\xEE") {
+        3""",
+            ),
+        ],
+        ["allowlist_tails_long_names_and_new_separators"],
+    ),
+    # Review round 8, N10: decoded bytes that are not valid UTF-8 —
+    # overlong `%C0%BA` — wipe the whole field. Skip the check and the
+    # mojibake bytes sit between name and value, unscanned.
+    "utf8-not-checked": (
+        [
+            e(
+                D / "policy.rs",
+                """            if std::str::from_utf8(&decoded).is_err() {""",
+                """            if std::str::from_utf8(&decoded).is_err() && decoded.is_empty() {""",
+            )
+        ],
+        ["allowlist_tails_long_names_and_new_separators"],
+    ),
+    # Review round 8: an unquoted credential value ends at whitespace
+    # ONLY — `&`, `;`, `,`, quotes are credential bytes. Letting `&`
+    # terminate leaves `password=hunter&2xyz`'s `2xyz` in the clear.
+    "value-ends-at-amp": (
+        [
+            e(
+                D / "policy.rs",
+                """        scheme
+            + value[scheme..]
+                .iter()
+                .take_while(|b| !b.is_ascii_whitespace())
+                .count()""",
+                """        scheme
+            + value[scheme..]
+                .iter()
+                .take_while(|b| !b.is_ascii_whitespace() && **b != b'&')
+                .count()""",
+            )
+        ],
+        ["allowlist_tails_long_names_and_new_separators"],
+    ),
+    # Review round 8, N13: `…status_code` / `…exit.code` are operational
+    # at ANY namespace depth — remove the trailing-parts keep and
+    # `http.response.status_code`/`process.exit.code` refuse opt-in.
+    "namespaced-codes-refused": (
+        [
+            e(
+                D / "policy.rs",
+                """    if tail(b"status", b"code") || tail(b"exit", b"code") {
+        return false;
+    }""",
+                """    let _ = tail(b"status", b"code") && tail(b"exit", b"code");""",
+            )
+        ],
+        ["allowlist_tails_long_names_and_new_separators"],
     ),
 }
 
@@ -1174,15 +1286,19 @@ PINS = {
     "a_commit_sha_and_a_hex_trace_id_are_identifiers": ("redaction.rs", [546, 550]),
     "pin_tails_and_new_credential_keys_still_refuse": (
         "redaction.rs",
-        [585, 591, 607],
+        [601, 602, 607, 623],
     ),
     "non_benign_names_and_bad_escapes_lose_the_field": (
         "redaction.rs",
-        [646, 648, 672, 690, 692],
+        [662, 664, 688, 706, 708],
     ),
     "credential_codes_refuse_and_operational_keys_opt_in": (
         "redaction.rs",
-        [722, 723, 738, 762, 768, 774, 801],
+        [738, 739, 754, 777, 778, 784, 785, 790, 817, 819],
+    ),
+    "allowlist_tails_long_names_and_new_separators": (
+        "redaction.rs",
+        [868, 898, 923, 924, 945, 955, 965, 988],
     ),
     "a_replayed_batch_is_counted_not_rewritten": ("replay.rs", [23, 27, 35, 36]),
     "a_replayed_control_call_returns_the_same_record": ("replay.rs", [65, 71]),
@@ -1280,8 +1396,14 @@ def _bak(name: str, path: Path) -> Path:
 
 def mutate(name: str) -> None:
     """Apply `name`'s edit(s); `old` must appear in its file exactly once.
-    The pre-edit file is backed up first so `restore` is byte-exact."""
+    The pre-edit file is backed up first so `restore` is byte-exact. Any
+    backup left by an interrupted run of THIS mutant is stale — keeping
+    it would write old bytes over the real file on restore (review
+    round 8, N12)."""
     edits, _ = MUTANTS[name]
+    stale = BACKUP / name
+    if stale.exists():
+        shutil.rmtree(stale)
     for path, old, new in edits:
         text = path.read_text()
         count = text.count(old)
